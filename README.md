@@ -101,7 +101,7 @@ What's different compared to Project Genesis:
 
 The off-screen image can be rendered at twice its display size and reduced afterwards to smooth the pipe edges. It is stored bottom row first, so the final blit flips it.
 
-The small Windows control-panel preview was a huge pain the ass to get working. Raylib cannot adopt a HWND owned by the control panel applet. That preview therefore renders in a hidden Raylib window, reads back a 320x180 image and copies it to the supplied window with `StretchBlt`. This is janky and often causes light flickering. I don't know how else to do it.
+The small Windows control-panel preview was a huge pain the ass to get working. Raylib cannot adopt a HWND owned by the control panel applet. That preview therefore renders in a hidden Raylib window, reads back a 320x180 image and copies it with `StretchBlt` into a child window of the supplied one. The control panel keeps the supplied window (class `SSDemoParent`) for the whole dialog and ends each preview by sending `WM_CLOSE` to that child, so the preview exits when its child is destroyed.
 
 ## Install and Build
 
@@ -206,7 +206,7 @@ I needed it for debugging the autopilot but then decided it looks kind of cool a
 
 The upper strip is the tunnel from above, with the left wall at the top. The lower strip is the side view, with the ceiling at the top. Forward is to the right. A filled column or row means that some cell in that line contains a surface.
 
-| color | Meaning |
+| Color | Meaning |
 | --- | --- |
 | Gray | A pipe, fitting, duct or wall surface. |
 | Red | The planned route in an open cell. |

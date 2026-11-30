@@ -55,6 +55,91 @@ static partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool StretchBlt(nint dest, int x, int y, int w, int h, nint src, int sx, int sy, int sw, int sh, int rop);
 
+    // A bunch of stuff so we can handle previews as scrnsave.lib does it:
+    // a WS_CHILD of the /p HWND, pumped until WM_DESTROY / WM_QUIT.
+
+    internal const uint WsChild = 0x40000000, WsVisible = 0x10000000, WsClipChildren = 0x02000000;
+    internal const uint WmDestroy = 0x0002, WmPaint = 0x000F, WmClose = 0x0010, WmEraseBkgnd = 0x0014, WmQuit = 0x0012;
+    internal const uint PmRemove = 0x0001;
+    internal const uint QsAllInput = 0x04FF;
+    internal const int IdcArrow = 32512;
+    internal const int BlackBrush = 4;
+
+    [LibraryImport("kernel32.dll")]
+    internal static partial nint GetModuleHandleW(nint name);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    internal static partial ushort RegisterClassExW(ref WndClassEx wc);
+
+    [LibraryImport("user32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial nint CreateWindowExW(uint exStyle, nint classAtom, string name, uint style,
+        int x, int y, int w, int h, nint parent, nint menu, nint instance, nint param);
+
+    [LibraryImport("user32.dll")]
+    internal static partial nint DefWindowProcW(nint hwnd, uint msg, nint wParam, nint lParam);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool DestroyWindow(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool MoveWindow(nint hwnd, int x, int y, int w, int h, [MarshalAs(UnmanagedType.Bool)] bool repaint);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool IsWindowVisible(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ValidateRect(nint hwnd, nint rect);
+
+    [LibraryImport("user32.dll")]
+    internal static partial nint LoadCursorW(nint instance, nint name);
+
+    [LibraryImport("gdi32.dll")]
+    internal static partial nint GetStockObject(int index);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool PeekMessageW(out Msg msg, nint hwnd, uint min, uint max, uint remove);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool TranslateMessage(in Msg msg);
+
+    [LibraryImport("user32.dll")]
+    internal static partial nint DispatchMessageW(in Msg msg);
+
+    [LibraryImport("user32.dll")]
+    internal static partial void PostQuitMessage(int exitCode);
+
+    // Sleeps until the timeout or until a message arrives, whichever is first.
+    [LibraryImport("user32.dll")]
+    internal static partial uint MsgWaitForMultipleObjects(uint count, nint handles,
+        [MarshalAs(UnmanagedType.Bool)] bool waitAll, uint milliseconds, uint wakeMask);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WndClassEx
+    {
+        public int cbSize;
+        public uint style;
+        public nint lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public nint hInstance, hIcon, hCursor, hbrBackground, lpszMenuName, lpszClassName, hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Msg
+    {
+        public nint hwnd;
+        public uint message;
+        public nint wParam, lParam;
+        public uint time;
+        public int ptX, ptY;
+        public uint lPrivate;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct Rect
     {

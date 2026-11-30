@@ -1,4 +1,5 @@
 using Raylib_cs;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
@@ -356,38 +357,153 @@ static class Program
         File.WriteAllBytes(path, file);
     }
 
-    // Win32 control-panel preview. raylib cannot adopt another process's HWND.
+    // Win32 control-panel preview. raylib cannot draw into an arbitrary HWND, so frames
+    // render in Rehearsal's hidden raylib window and are blitted into the child.
+    //
+    // This follows scrnsave.lib as far as I could trace from ReactOS and Spy++: create
+    // a WS_CHILD of the HWND Windows passes, draw into its client area, pump messages,
+    // and exit when the child is destroyed. The HWND Windows passes always stays alive.
+    // The control panel applet tells a preview to end by sending WM_CLOSE or WM_QUIT to
+    // the child window it created.
 
-    static int ShowPreview(Mode mode)
+    static PreviewBuffer previewFrame;
+    static bool childDestroyed;
+
+    static unsafe int ShowPreview(Mode mode)
     {
-        // Render in Rehearsal's hidden raylib window, then blit into the HWND supplied
-        // by Windows. IsWindow is also the shutdown signal: the control panel destroys
-        // its preview child when another saver is selected.
-        nint hwnd = mode.Owner;
-        if (hwnd == 0 || !NativeMethods.IsWindow(hwnd)) return 0;
+        nint parent = mode.Owner;
+        if (parent == 0 || !NativeMethods.IsWindow(parent))
+            return 0;
+
+        nint instance = NativeMethods.GetModuleHandleW(0);
+        nint className = Marshal.StringToHGlobalUni("GenesisTunnelPreview");
+
+        var wc = new NativeMethods.WndClassEx
+        {
+            cbSize = sizeof(NativeMethods.WndClassEx),
+            lpfnWndProc = (nint)(delegate* unmanaged<nint, uint, nint, nint, nint>)&PreviewProc,
+            hInstance = instance,
+            hCursor = NativeMethods.LoadCursorW(0, NativeMethods.IdcArrow),
+            hbrBackground = NativeMethods.GetStockObject(NativeMethods.BlackBrush),
+            lpszClassName = className,
+        };
+
+        ushort atom = NativeMethods.RegisterClassExW(ref wc);
+
+        if (atom == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        NativeMethods.GetClientRect(parent, out NativeMethods.Rect pr);
+
+        int cw = pr.Right - pr.Left, ch = pr.Bottom - pr.Top;
+        nint child = NativeMethods.CreateWindowExW(0, atom, "Preview",
+            NativeMethods.WsChild | NativeMethods.WsVisible | NativeMethods.WsClipChildren,
+            0, 0, cw, ch, parent, 0, instance, 0);
+
+        if (child == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
 
         const int width = 320, height = 180;
         Settings cfg = mode.LoadSettings();
+
         var show = new Rehearsal(cfg, PickSeed(cfg), width, height, 1);
+
         try
         {
             using var buffer = PreviewBuffer.Create(width, height);
+
             var clock = Stopwatch.StartNew();
             double last = 0;
-            while (NativeMethods.IsWindow(hwnd) && NativeMethods.GetClientRect(hwnd, out NativeMethods.Rect client))
+
+            while (true)
             {
+                // Drains our child's messages and raylib's hidden window, which lives on this thread too.
+                bool quit = false;
+
+                while (NativeMethods.PeekMessageW(out NativeMethods.Msg msg, 0, 0, 0, NativeMethods.PmRemove))
+                {
+                    if (msg.message == NativeMethods.WmQuit)
+                    {
+                        quit = true;
+                        break;
+                    }
+
+                    NativeMethods.TranslateMessage(in msg);
+                    NativeMethods.DispatchMessageW(in msg);
+                }
+
+                if (quit || !NativeMethods.IsWindow(child) || !NativeMethods.IsWindow(parent))
+                    break;
+
+                // The panel shows its preview window only after starting us; skip frames until then.
                 double now = clock.Elapsed.TotalSeconds;
-                show.Flight.Update((float)Math.Min(now - last, 0.1));
+
+                if (NativeMethods.IsWindowVisible(parent))
+                {
+                    // Follow the parent if the panel resizes it. TODO: can this happen???
+                    NativeMethods.GetClientRect(parent, out pr);
+
+                    int pw = pr.Right - pr.Left, ph = pr.Bottom - pr.Top;
+
+                    if (pw != cw || ph != ch)
+                    {
+                        NativeMethods.MoveWindow(child, 0, 0, pw, ph, false);
+                        cw = pw;
+                        ch = ph;
+                    }
+
+                    show.Flight.Update((float)Math.Min(now - last, 0.1));
+                    buffer.Load(show.Picture(out _, out _));
+                    previewFrame = buffer;
+
+                    if (NativeMethods.GetClientRect(child, out NativeMethods.Rect client))
+                        buffer.Blit(child, client);
+                }
+
                 last = now;
-                buffer.Load(show.Picture(out _, out _));
-                buffer.Blit(hwnd, client);
-                Thread.Sleep(30);
+
+                NativeMethods.MsgWaitForMultipleObjects(0, 0, false, 30, NativeMethods.QsAllInput);
             }
             return 0;
         }
         finally
         {
+            previewFrame = null;
+
+            if (!childDestroyed && NativeMethods.IsWindow(child))
+                NativeMethods.DestroyWindow(child);
+
             Raylib.CloseWindow();
         }
+    }
+
+    [UnmanagedCallersOnly]
+    static nint PreviewProc(nint hwnd, uint msg, nint wParam, nint lParam)
+    {
+        switch (msg)
+        {
+            case NativeMethods.WmEraseBkgnd:
+                // Once a frame exists, WM_PAINT repaints it; erasing to black first would flicker.
+                if (previewFrame != null)
+                    return 1;
+
+                break;
+            case NativeMethods.WmPaint:
+                if (previewFrame != null && NativeMethods.GetClientRect(hwnd, out NativeMethods.Rect client))
+                {
+                    NativeMethods.ValidateRect(hwnd, 0);
+                    try { previewFrame.Blit(hwnd, client); }
+                    catch { }   // An exception must not cross the native boundary.
+                    return 0;
+                }
+                break;
+            case NativeMethods.WmDestroy:
+                childDestroyed = true;
+                NativeMethods.PostQuitMessage(0);
+                return 0;
+        }
+
+        // WM_CLOSE falls through: DefWindowProc destroys the window, which ends the preview.
+        return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
