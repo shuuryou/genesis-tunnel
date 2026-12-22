@@ -341,9 +341,11 @@ sealed class Player
 
             case EventType.Layer2D:
                 // A flat rectangle. With additive blending and a color that fades
-                // from white to black this is the white flash between shots.
+                // from white to black this is the white flash between shots. It has to
+                // cover everything, including a pipe that is touching the lens in a crash,
+                // which is nearer than this rectangle as far as the depth test can tell.
 
-                Rlgl.EnableDepthTest();
+                Rlgl.DisableDepthTest();
                 Rlgl.DisableDepthMask();
 
                 SetEventBlend(e);
@@ -364,6 +366,7 @@ sealed class Player
 
                 Rlgl.SetTexture(0);
                 Rlgl.DrawRenderBatchActive();
+                Rlgl.EnableDepthTest();
                 Rlgl.EnableDepthMask();
                 break;
 

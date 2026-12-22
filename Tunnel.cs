@@ -1207,13 +1207,130 @@ sealed class Tunnel
         return c.Grid.Solid[Grid.Index(ix, iy, slice % Grid.NZ)] != 0;
     }
 
-    public bool PlanCrash(double cameraS, double reach, Random rng, out double crashS)
+    // What the camera should look at when it hits something at s: the middle of the
+    // surfaces around the point of contact.
+    public Vector2 ImpactPoint(double s, double reach)
+    {
+        Vector2 at = PathAt(s, reach), sum = Vector2.Zero;
+        int slice = (int)Math.Floor(s / Grid.Slice), cx = Grid.IX(at.X), cy = Grid.IY(at.Y), n = 0;
+
+        for (int iz = slice; iz <= slice + 2; iz++)
+            for (int iy = Math.Max(2, cy - 4); iy <= Math.Min(Grid.NY - 3, cy + 4); iy++)
+                for (int ix = Math.Max(2, cx - 4); ix <= Math.Min(Grid.NX - 3, cx + 4); ix++)
+                    if (CellState(iz, ix, iy) == 2)
+                    {
+                        sum += new Vector2(Grid.X(ix), Grid.Y(iy));
+                        n++;
+                    }
+
+        return n > 0 ? sum / n : at;
+    }
+
+    // Is this surface met head-on, with nothing right in front of it for three units?
+    // The side of a pipe that runs along the tunnel is not: it continues towards the
+    // camera, which would only scrape along it.
+    bool HeadOn(int slice, int ix, int iy)
+    {
+        if (CellState(slice, ix, iy) != 2)
+            return false;
+
+        for (int iz = slice - 1; iz >= slice - 6; iz--)
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (CellState(iz, ix + dx, iy + dy) == 2)
+                        return false;
+
+        return true;
+    }
+
+    // Everything between two slices that could be hit head-on, best first: large, close
+    // to the safe route, and with some chance involved so it is not always the same pipe.
+    List<(int Slice, int Cell)> HeadOnTargets(int from, int to, Random rng)
+    {
+        var found = new List<(int Slice, int Cell, float Score)>();
+
+        for (int slice = from; slice <= to; slice++)
+        {
+            Vector2 here = route[slice - routeFirst];
+
+            for (int iy = 2; iy < Grid.NY - 2; iy++)
+                for (int ix = 2; ix < Grid.NX - 2; ix++)
+                {
+                    float d = Vector2.Distance(new Vector2(Grid.X(ix), Grid.Y(iy)), here);
+
+                    if (d > 4 || !HeadOn(slice, ix, iy))
+                        continue;
+
+                    int size = 0;
+
+                    for (int iz = slice; iz <= slice + 2; iz++)
+                        for (int dy = -2; dy <= 2; dy++)
+                            for (int dx = -2; dx <= 2; dx++)
+                                if (CellState(iz, ix + dx, iy + dy) == 2) size++;
+
+                    found.Add((slice, (iy * Grid.NX) + ix, d - (size * 0.06f) + (float)rng.NextDouble()));
+                }
+        }
+
+        // One entry per spot. Its neighbors would only fail for the same reason.
+        var picked = new List<(int Slice, int Cell)>();
+
+        foreach (var (slice, cell, _) in found.OrderBy(f => f.Score))
+        {
+            if (picked.Count == 12)
+                break;
+
+            if (!picked.Any(p => Math.Abs(p.Slice - slice) <= 3 &&
+                                 Math.Abs((p.Cell % Grid.NX) - (cell % Grid.NX)) <= 2 &&
+                                 Math.Abs((p.Cell / Grid.NX) - (cell / Grid.NX)) <= 2))
+                picked.Add((slice, cell));
+        }
+
+        return picked;
+    }
+
+    // The pipe surfaces nearest to the safe route at a few random places, whichever way
+    // they run. The outermost cells are the walls, floor and ceiling and do not count.
+    List<(int Slice, int Cell)> NearestTargets(int from, int to, Random rng)
+    {
+        var picked = new List<(int Slice, int Cell)>();
+
+        for (int tries = 0; tries < 12; tries++)
+        {
+            int slice = rng.Next(from, to + 1), nearest = -1;
+            Vector2 here = route[slice - routeFirst];
+            float best = 3.2f;
+
+            for (int iy = 2; iy < Grid.NY - 2; iy++)
+                for (int ix = 2; ix < Grid.NX - 2; ix++)
+                {
+                    if (CellState(slice, ix, iy) != 2)
+                        continue;
+
+                    float d = Vector2.Distance(new Vector2(Grid.X(ix), Grid.Y(iy)), here);
+
+                    if (d <= best)
+                    {
+                        best = d;
+                        nearest = (iy * Grid.NX) + ix;
+                    }
+                }
+
+            if (nearest >= 0)
+                picked.Add((slice, nearest));
+        }
+
+        return picked;
+    }
+
+    public bool PlanCrash(double cameraS, double reach, double shortest, bool headOn, Random rng, out double crashS)
     {
         // A crash is a route like any other, except that it ends in a pipe. The raw
         // route is re-planned from just beyond the stretch the camera is averaging
         // right now, drifts over to a surface some way ahead under the planner's usual
         // limit on sideways steps, and then stays on that line. The camera follows
         // with its ordinary glide, so there is no separate steering to blend in.
+        // The drift takes between "shortest" and 46 units.
         // crashS is where that glide path first touches something solid.
         crashS = -1;
         int reachSlices = (int)Math.Ceiling(reach / Grid.Slice);
@@ -1225,43 +1342,25 @@ sealed class Tunnel
         Vector2 from = route[first - routeFirst];
         int fromCell = (Grid.IY(from.Y) * Grid.NX) + Grid.IX(from.X);
 
-        for (int tries = 0; tries < 12; tries++)
+        // arrive: the raw route reaches the line through the target. impact: one
+        // reach later, where the gliding camera has fully settled on that line.
+        // last: the route is held a little longer so the average there is clean.
+        // It has to stay inside the frozen part; the newest section may be re-planned.
+        int hold = reachSlices + 4;
+        int nearestImpact = first + (int)(shortest / Grid.Slice) + reachSlices;
+        int farthestImpact = Math.Min(first + (int)(46 / Grid.Slice) + reachSlices,
+                                      Math.Min(settled, routeFirst + route.Count) - 1 - hold);
+
+        if (farthestImpact < nearestImpact)
+            return false;
+
+        List<(int Slice, int Cell)> targets = headOn
+            ? HeadOnTargets(nearestImpact, farthestImpact, rng)
+            : NearestTargets(nearestImpact, farthestImpact, rng);
+
+        foreach (var (impact, targetCell) in targets)
         {
-            // arrive: the raw route reaches the line through the target. impact: one
-            // reach later, where the gliding camera has fully settled on that line.
-            // last: the route is held a little longer so the average there is clean.
-            int run = (int)((24 + (rng.NextDouble() * 22)) / Grid.Slice);
-            int arrive = first + run, impact = arrive + reachSlices, last = impact + reachSlices + 4;
-
-            // Stay inside the frozen part of the route; the newest section may be re-planned.
-            if (last >= settled || last - routeFirst >= route.Count || !chunks.TryGetValue(impact / Grid.NZ, out Chunk c))
-                continue;
-
-            // The nearest pipe surface to where the safe route would have passed. The
-            // outermost cells are the walls, floor and ceiling, which do not count.
-            Vector2 here = route[impact - routeFirst];
-            float best = float.MaxValue;
-            int targetCell = -1;
-            int iz = impact % Grid.NZ;
-
-            for (int iy = 2; iy < Grid.NY - 2; iy++)
-                for (int ix = 2; ix < Grid.NX - 2; ix++)
-                {
-                    if (c.Grid.Solid[Grid.Index(ix, iy, iz)] == 0)
-                        continue;
-
-                    float d = Vector2.Distance(new Vector2(Grid.X(ix), Grid.Y(iy)), here);
-
-                    if (d < best)
-                    {
-                        best = d;
-                        targetCell = (iy * Grid.NX) + ix;
-                    }
-                }
-
-            if (best > 3.2f)
-                continue;
-
+            int arrive = impact - reachSlices, last = impact + hold;
             Vector2[] approach = Approach(first, fromCell, arrive, targetCell);
 
             if (approach == null)
@@ -1275,15 +1374,22 @@ sealed class Tunnel
                 route[at + i] = i < approach.Length ? approach[i] : target;
 
             // Usually that is the target, but anything the glide path clips on the way
-            // is just as good a crash.
+            // is just as good a crash, as long as it is not a scrape when head-on is asked.
             for (double t = cameraS + 2; t <= SliceS(impact) + 1; t += 0.25)
-                if (SolidAt(t, PathAt(t, reach)))
-                {
-                    crashS = t;
-                    return true;
-                }
+            {
+                Vector2 p = PathAt(t, reach);
 
-            // The glide path missed everything. Put the safe route back.
+                if (!SolidAt(t, p))
+                    continue;
+
+                if (headOn && !HeadOn((int)Math.Floor(t / Grid.Slice), Grid.IX(p.X), Grid.IY(p.Y)))
+                    break;
+
+                crashS = t;
+                return true;
+            }
+
+            // The glide path missed, or only scraped something. Put the safe route back.
             for (int i = 0; i < count; i++)
                 route[at + i] = safe[i];
         }

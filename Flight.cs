@@ -84,6 +84,11 @@ sealed class Flight
 {
     const float OriginalSpeed = 25f;      // corridor units per second
 
+    // For an impact, camera stops just short of the surface, picture stays clear
+    // for a moment, turns white, and the restart happens behind the white.
+    const double ImpactGap = 0.35;        // corridor units
+    const float ImpactClear = 0.05f, ImpactFade = 0.12f, ImpactHold = 0.2f; // seconds
+
     // The four lights of the original scene shine from these directions (corridor coordinates).
     static readonly Vector3[] LightFrom =
     [
@@ -109,7 +114,7 @@ sealed class Flight
     public Vector2 Across { get; private set; }
 
     // Cruise goals and the values that are easing towards them.
-    float moodLeft, moodSpeed = 1;
+    float moodLeft, moodAge, moodSpeed = 1;
     float speed, fov = 45, fovGoal = 45;
     float lookAhead = 150, lookAheadGoal = 150, lookX = 0.15f, lookXGoal = 0.15f, lookY = -0.5f, lookYGoal = -0.5f;
     float roll, rollRate, rollRateGoal;
@@ -124,6 +129,8 @@ sealed class Flight
     // seconds ahead, because the route drifts into the pipe instead of swerving.
     float crashIn;
     double crashS = -1; // where the planned crash happens (-1 = none planned)
+    int crashMisses;    // how often in a row there was nothing to hit head-on
+    float impact = -1;  // seconds since the camera hit the surface (-1 = still flying)
 
     // Flashes are shared by the opening, warps and crash cuts.
     float flash, flashFade = 0.8f;
@@ -197,6 +204,7 @@ sealed class Flight
         // separate mode with a near target and a level horizon, not just another
         // random camera offset.
         bool lookAround = !cut && warpTime < 0 && Chance(cfg.LookAround / 100.0 * 0.45);
+        moodAge = 0;
 
         if (lookAround)
         {
@@ -296,27 +304,44 @@ sealed class Flight
         // Ease actual speed towards the mood/warp target rather than stepping it.
         float wanted = OriginalSpeed * cfg.Speed / 100f * moodSpeed * (1 + (warp * 2.5f * strength));
         speed = Ease(speed, wanted, warpTime >= 0 ? 2.5f : 0.8f, dt);
-        S += speed * dt;
+
+        if (impact >= 0)
+        {
+            impact += dt;
+        }
+        else
+        {
+            S += speed * dt;
+
+            if (crashS >= 0 && S >= crashS - ImpactGap)
+            {
+                // Contact. Stay here, however far the last step would have gone.
+                S = crashS - ImpactGap;
+                impact = 0;
+            }
+        }
 
         // A planned suicide/crash is already part of the route. Here it only turns the
-        // look direction and fades to white. The restart happens once the white frame
-        // hides the cut.
+        // look direction and, after contact, fades to white. The restart happens once
+        // the white frame hides the cut.
         float white = 0, crashSteer = 0;
 
         if (crashS >= 0)
         {
-            double left = crashS - 0.35 - S;
-            white = Smooth(1 - (float)(left / (speed * 0.26f)));
-            // Turn the view towards the direction of travel over the last second or
-            // so, measured in time so that a fast flight does not snap its head round.
+            double left = crashS - ImpactGap - S;
+            // No white before contact, or it would hide the very thing being hit.
+            white = impact < 0 ? 0 : Smooth((impact - ImpactClear) / ImpactFade);
+            // Turn the view towards the surface over the last second or so, measured
+            // in time so that a fast flight does not snap its head round.
             crashSteer = Smooth(1 - (float)(left / MathF.Max(12f, speed * 1.2f)));
 
-            if (left <= 0)
+            if (impact >= ImpactHold)
             {
                 // The flash is covering the screen. Resume further along the tunnel.
                 S = tunnel.Restart(S);
                 Crashes++;
                 crashS = -1;
+                impact = -1;
                 crashIn = Wait(cfg.CrashEvery);
                 warpTime = -1;
                 NewMood(true);
@@ -335,13 +360,24 @@ sealed class Flight
         {
             // The tunnel re-plans the route ahead so that it ends in a pipe. Nothing
             // changes within the stretch that is currently averaged into the camera.
-            if (!tunnel.PlanCrash(S, glide, rng, out crashS))
+            // Flying straight into something looks best. Only a tunnel that keeps
+            // offering nothing of the kind gets a crash into the side of a pipe.
+            if (tunnel.PlanCrash(S, glide, 24, crashMisses < 8, rng, out crashS))
+            {
+                crashMisses = 0;
+            }
+            else
+            {
+                crashMisses++;
                 crashIn = 1.5f; // nothing to hit there; try again soon
+            }
         }
 
         // Where the tunnel found no way through a section, the route goes into a
-        // surface whether the autopilot is depressed or not. Same ending.
-        if (crashS < 0 && tunnel.Doomed(S, glide, out double hit))
+        // surface whether the autopilot is depressed or not. Same ending, and if
+        // there is time for it, the same proper choice of what to fly into.
+        if (crashS < 0 && tunnel.Doomed(S, glide, out double hit) &&
+            !tunnel.PlanCrash(S, glide, 8, true, rng, out crashS))
             crashS = hit;
 
         tunnel.Update(S);
@@ -356,9 +392,18 @@ sealed class Flight
         V3d eye = tunnel.World(S, across.X, across.Y);
 
         fov = Ease(fov, fovGoal, 0.7f, dt);
-        lookAhead = Ease(lookAhead, lookAheadGoal, 0.6f, dt);
-        lookX = Ease(lookX, lookXGoal, 0.6f, dt);
-        lookY = Ease(lookY, lookYGoal, 0.6f, dt);
+
+        // The view angle depends on 1 / lookAhead. When the look point moves away again
+        // after a sideways look, easing the distance itself would do nearly the whole
+        // turn in the first few frames, so its reciprocal is eased instead. On the way
+        // in, easing the distance is right: the turn waits until the flight has slowed.
+        moodAge += dt;
+        float turn = 0.6f * Smooth(moodAge / 1.5f);
+        lookAhead = lookAheadGoal > lookAhead
+            ? 1 / Ease(1 / lookAhead, 1 / lookAheadGoal, turn, dt)
+            : Ease(lookAhead, lookAheadGoal, 0.6f, dt);
+        lookX = Ease(lookX, lookXGoal, turn, dt);
+        lookY = Ease(lookY, lookYGoal, turn, dt);
 
         // Look at a point further down the corridor (far away when cruising, close and
         // off to one side when looking around)...
@@ -366,10 +411,10 @@ sealed class Flight
 
         if (crashSteer > 0)
         {
-            // ...but on a crash course, look where we are going.
-            Vector2 next = tunnel.PathAt(S + 1.5, glide);
-            Vector3 heading = Vector3.Normalize((tunnel.World(S + 1.5, next.X, next.Y) - eye).ToVector3());
-            forward = Vector3.Normalize(Vector3.Lerp(forward, heading, crashSteer * 0.85f));
+            // ...but on a crash course, look at what we are about to hit.
+            Vector2 target = tunnel.ImpactPoint(crashS, glide);
+            Vector3 heading = Vector3.Normalize((tunnel.World(crashS + 1, target.X, target.Y) - eye).ToVector3());
+            forward = Vector3.Normalize(Vector3.Lerp(forward, heading, crashSteer));
         }
 
         // Roll: either keep turning, or ease back to level.
@@ -380,7 +425,7 @@ sealed class Flight
         }
 
         rollRate = Ease(rollRate, rollRateGoal, level ? 3f : 0.8f, dt);
-        roll += rollRate * (1 + warp) * dt;
+        if (impact < 0) roll += rollRate * (1 + warp) * dt;
 
         // "Up" is -Y in this world; the roll turns it around the viewing direction.
         Vector3 up = Mat.Rotate(forward.X, forward.Y, forward.Z, roll).Point(new Vector3(0, -1, 0));
